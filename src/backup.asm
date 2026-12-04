@@ -5,6 +5,9 @@
 ; A1.1  "TC COMPUTERS CP/M BACKUP - Version 1.0", TMX Portugal: 40
 ;       tracks, side 0.
 ; A1.2  Version 1.1: all NTRK CP/M tracks (80 cylinders x 2 sides).
+; A1.3  Version 1.2: 40 or 160 tracks, as the source disk is (the BDOS
+;       logs it in and the CBIOS tells the format by its DPB); format
+;       the destination the same way first.
 ;
 ; Copies track by track with a read-back verify, driving the FD1770
 ; directly.  The counters hold CP/M track numbers; on double-sided
@@ -103,6 +106,9 @@ GET_CONFIRM:	; "Press ENTER to execute or Q to reboot CP/M"
 	jr nz,GET_CONFIRM		;0150
 	jp WBOOT_VEC		; JP WBOOT: return to CP/M
 CHECK_SAME_DRV:	; If src==dst: single-drive mode (swap disks per track)
+	if MIXED
+	call SRC_FORMAT		; 40 or 160 tracks?
+	endif
 	ld a,(SRC_DRIVE)		; load source drive number
 	ld b,a			;0158
 	ld a,(DST_DRIVE)		; load destination drive number
@@ -132,7 +138,11 @@ TWO_DRV_LOOP:	; Two-drive copy: outer track loop (0..NTRK-1)
 	call SELECT_DRIVE		; select source drive via HRD
 	ld a,(CURRENT_TRACK)		; track the heads are on ...
 	if NSIDES == 2
+	if MIXED
+	call TRK2CYL
+	else
 	srl a			; ... as a cylinder
+	endif
 	endif
 	out (0c1h),a		;0195	; FDCTRK: FD1770 track register
 	call SEEK_TO_TRACK		; seek source drive to current track
@@ -157,7 +167,11 @@ TWO_WR_DEST:	; Select dest drive, seek to track, write 16 sectors
 	call SELECT_DRIVE		; select dest drive via HRD
 	ld a,(CURRENT_TRACK)		; track the heads are on ...
 	if NSIDES == 2
+	if MIXED
+	call TRK2CYL
+	else
 	srl a			; ... as a cylinder
+	endif
 	endif
 	out (0c1h),a		;01c7	; FDCTRK: FD1770 track register
 	call SEEK_TO_TRACK		; seek dest drive to current track
@@ -197,7 +211,12 @@ TWO_COMPARE:	; Compare source buffer (1000h) vs verify buffer (3000h)
 	ld (CURRENT_TRACK),a		; will be next track on next iteration
 	inc a			; increment and save new sector/track position
 	ld (CURRENT_SECTOR),a		;021c
+	if MIXED
+	ld hl,VAR_NTRK
+	cp (hl)
+	else
 	cp NTRK			; all tracks done?
+	endif
 	jr z,COPY_COMPLETE		; yes -> backup complete, print results
 	jp TWO_DRV_LOOP		; no -> loop back for next track
 TWO_VER_FAIL:	; Verify mismatch: decrement retry, re-write track
@@ -303,6 +322,20 @@ ONE_VER_READ:	; Re-read slave into verify buffer at 7000h
 	call MEM_COMPARE		; byte-by-byte comparison
 	jr nz,ONE_VER_FAIL		; mismatch? -> decrement verify retry, re-write batch
 	ld a,(BATCH_LIMIT_TRK)		;02f8
+	if MIXED
+	ld hl,VAR_NTRK
+	cp (hl)
+	jp z,ONE_COMPLETE
+	ld (BATCH_BASE_TRK),a
+	add a,006h
+	ld b,a
+	ld a,(hl)
+	add a,2			; ran past the end (both 40 and 160
+	cp b			; are 6n + 4)?
+	ld a,b
+	jr nz,ONE_NEXT_BATCH
+	ld a,(hl)		; last batch ends at the last track
+	else
 	cp NTRK			; all tracks done?
 	jp z,ONE_COMPLETE		; yes -> backup complete
 	ld (BATCH_BASE_TRK),a		; save new batch base track
@@ -311,6 +344,7 @@ ONE_VER_READ:	; Re-read slave into verify buffer at 7000h
 				; last batch is 4 tracks: 40 and 160 both are)
 	jr nz,ONE_NEXT_BATCH		;0307
 	ld a,NTRK		; last batch ends at the last track
+	endif
 ONE_NEXT_BATCH:	; Advance 6-track window, loop for next batch
 	ld (BATCH_LIMIT_TRK),a		; save batch limit for next iteration
 	call PROMPT_INSERT		; prompt to insert master disk again
@@ -353,7 +387,11 @@ READ_NEXT_SEC:	; Advance sector, check if track complete (16 sectors)
 	ld a,(CURRENT_SECTOR)		; heads are now on this track:
 	if NSIDES == 2
 	push af			; (A is the track counter below)
+	if MIXED
+	call TRK2CYL
+	else
 	srl a			; its cylinder ...
+	endif
 	out (0c1h),a		; ... to the FDC track register
 	pop af
 	else
@@ -382,7 +420,11 @@ WRITE_NEXT_SEC:	; Advance sector, check if track complete
 	ld a,(CURRENT_SECTOR)		; heads are now on this track:
 	if NSIDES == 2
 	push af			; (A is the track counter below)
+	if MIXED
+	call TRK2CYL
+	else
 	srl a			; its cylinder ...
+	endif
 	out (0c1h),a		; ... to the FDC track register
 	pop af
 	else
@@ -485,7 +527,11 @@ SEEK_TO_TRACK:	; Seek FDC head to track with 10 retries + RESTORE on error
 SEEK_RETRY:	; Seek retry loop: issue seek, check status bits 3-4
 	ld a,(CURRENT_SECTOR)		; target track ...
 	if NSIDES == 2
+	if MIXED
+	call TRK2CYL
+	else
 	srl a			; ... as a cylinder (side: SELECT_DRIVE)
+	endif
 	endif
 	call SEEK_CMD		; issue SEEK with verify (SEKCMD 15h)
 	and 018h		; check status bits 3-4 (CRC error, RNF)
@@ -518,8 +564,14 @@ SELECT_BITMASK:	; Rotate bitmask to select correct drive bit
 	and 05fh		; merge: drive N selected, side 0, MFM, ROM off, LED on
 	if NSIDES == 2
 	ld b,a
+	if MIXED
+	ld a,(VAR_DS)		; 40-track: always side 0
+	rra
+	jr nc,SELECT_SIDE
+	endif
 	ld a,(CURRENT_SECTOR)	; side of the target track
 	rra			; carry = side
+SELECT_SIDE:
 	ld a,b
 	jr nc,SELECT_LATCH
 	res SIDE1N,a		; side 1: SIDE1# low
@@ -620,6 +672,50 @@ PRINT_STRING:	; BDOS func 9: print $-terminated string at DE
 	call BDOS_VEC		;04ce
 	ret			;04d1
 
+	if MIXED
+; SRC_FORMAT: log the source disk in through the BDOS; its DPB says
+; 40-track A1.1 (DSM 151) or 80DS (DSM 157).  No disk: the BDOS
+; reports "Select" and warm boots.
+SRC_FORMAT:
+	ld c,BDOS_RSTDSK	; forget earlier log-ins
+	call BDOS_VEC
+	ld a,(SRC_DRIVE)
+	ld e,a
+	ld c,BDOS_SELDSK
+	call BDOS_VEC
+	ld c,BDOS_GETDPB
+	call BDOS_VEC		; HL = DPB
+	ld de,5
+	add hl,de
+	ld a,(hl)		; DSM, low byte
+	cp 155
+	ld a,40
+	ld b,0
+	jr c,SRC_FORMAT_SET
+	ld a,NTRK
+	inc b
+SRC_FORMAT_SET:
+	ld (VAR_NTRK),a
+	ld a,b
+	ld (VAR_DS),a
+	ret
+
+; TRK2CYL: A = CP/M track -> A = cylinder (80DS: track / 2)
+TRK2CYL:
+	push hl
+	ld hl,VAR_DS
+	bit 0,(hl)
+	pop hl
+	ret z
+	srl a
+	ret
+
+VAR_NTRK:	; tracks to copy: 40 or 160
+	defb NTRK
+VAR_DS:		; 1: 80DS, 0: 40-track
+	defb 1
+	endif
+
 SRC_DRIVE:	; Source drive number (0=A, 1=B, 2=C, 3=D)
 	defb 000h	;04d2
 DST_DRIVE:	; Destination drive number (0-3)
@@ -648,12 +744,18 @@ STR_TITLE:	; VT52 clear + "*** TC COMPUTERS CP/M BACKUP Version 1.0 ***"
 	defb 01Bh	;04dc  ESC
 	defm "H"	;04dd
 	defb 01Bh	;04de  ESC
+	if MIXED
+	defm "J*** TC COMPUTERS CP/M BACKUP - Version 1.2 ***"
+	defb 00Dh, 00Ah
+	defm "    80DS or 40 tracks, as the source diskette is"
+	else
 	if REV >= 12
 	defm "J*** TC COMPUTERS CP/M BACKUP - Version 1.1 ***"
 	defb 00Dh, 00Ah
 	defm "    80DS: 80 tracks, 2 sides -- based on Version 1.0"
 	else
 	defm "J*** TC COMPUTERS CP/M BACKUP - Version 1.0 ***"	;04df
+	endif
 	endif
 	defb 00Dh, 00Ah	;050e  CR, LF
 	defm "          Copyright by TMX Portugal"	;0510

@@ -6,6 +6,8 @@
 ;       para densidade dupla"): 40 cylinders, single sided, 1 KB blocks.
 ; A1.2  80DS: 80 cylinders, double sided, 4 KB blocks.  Same code, plus
 ;       a cylinder/side fold in front of every seek (see FOLD).
+; A1.3  A1.2 plus 40-track A1.1 disks in any drive (MIXED): the format
+;       of each disk is found when the drive is logged in (DETECT).
 ;
 ; Built from the original source (ref/CBIOS.MAC) and an annotated
 ; disassembly of the A1.1 system tracks.  The A1.1 configuration
@@ -62,6 +64,9 @@ WBOOT_JP:
 ; =====================================================================
 ; SIGN-ON -- VT52: ESC H (home), ESC J (clear to end of screen)
 ; =====================================================================
+; A1.3 keeps it in the sector buffer instead (see BLBUFF): it is
+; printed once, before the first disk access.
+	if MIXED == 0
 SIGNON:
 	defb	ESC, "H", ESC, "J"
 	defm	"CP/M Version 2.2"
@@ -80,11 +85,15 @@ SIGNON:
 	defb	CR, LF, LF
 	endif
 	defm	"$"
+	endif
 
 ; =====================================================================
 ; BOOT -- cold start, entered by the IPL with the system in memory
 ; =====================================================================
 BOOT:
+	if MIXED
+	ld	sp,CCP_BASE		; not in BLBUFF, which holds SIGNON
+	endif
 	xor	a
 	ld	(IOBYTE),a		; IOBYTE is not implemented
 	ld	(CDISK),a		; drive A:, user 0
@@ -105,6 +114,11 @@ WBOOT:
 	ld	sp,STACK
 	di
 	call	INIT			; also selects side 0
+	if MIXED
+	ld	c,0			; drive A: may hold a disk of the
+	call	DETECT			; other format by now
+	jr	c,WBOOT			; no disk: try again
+	endif
 	xor	a
 	call	LIGHT			; drive 0, LED on
 	ld	hl,CCP_BASE
@@ -119,11 +133,19 @@ WBLOP:
 	inc	d
 	cp	d
 	jr	nz,WBLOP
+	if MIXED
+	ld	a,(DRVDS)		; drive A: 80DS?
+	rra
+	ld	a,1
+	call	c,FOLD			; yes: cylinder 0, side 1
+	call	nc,STEPIN		; no: cylinder 1 (FOLD keeps carry)
+	else
 	if NSIDES == 2
 	ld	a,1			; CP/M track 1 = cylinder 0, side 1:
 	call	FOLD			; flip SIDE1#, the head stays put
 	else
 	call	STEPIN			; CP/M track 1 = cylinder 1
+	endif
 	endif
 	xor	a
 	call	RDLOOP			; sector 0 of track 1
@@ -251,6 +273,13 @@ SELDSK:
 	cp	NDRIVE
 	ret	nc
 	ld	(UNITDR),a
+	if MIXED
+	and	a			; NC (from CP above: CY)
+	bit	0,e			; E bit 0 = 0: the BDOS logs the
+	call	z,DETECT		; drive in -- find its format
+	ret	c			; no disk: HL = 0, "Select" error
+	ld	a,(UNITDR)
+	endif
 	ld	l,a			; 16 bytes per DPH
 	add	hl,hl
 	add	hl,hl
@@ -662,7 +691,7 @@ POINT_LOOP:
 	dec	a
 	jr	POINT_LOOP
 
-	if NSIDES == 1
+	if (NSIDES - 1) * (1 - MIXED) == 0	; single sided, or MIXED
 ; STEPIN: one cylinder in (WBOOT only, single-sided layout)
 STEPIN:
 	ld	a,STICMD
@@ -996,7 +1025,20 @@ PREPARA:
 	ld	a,(BLSECT)
 	out	(FDCSEC),a
 	if NSIDES == 2
+	if MIXED
+	ld	a,(BLDRIV)
+	ld	e,a
+	ld	d,0
+	ld	hl,DRVDS
+	add	hl,de
 	ld	a,(BLPIST)		; CP/M track ...
+	bit	0,(hl)			; 80DS disk in this drive?
+	jr	nz,PREPARA_FOLD
+	add	a,a			; no, 40-track: FOLD(2T) = cylinder T,
+PREPARA_FOLD:				; side 0
+	else
+	ld	a,(BLPIST)		; CP/M track ...
+	endif
 	call	FOLD			; ... -> side latched, A = cylinder
 	ld	(BLCYL),a
 	endif
@@ -1026,6 +1068,140 @@ FOLD_LATCH:
 	out	(HRD),a
 	call	TEMP			; let SIDE1# settle, as TOS does
 	pop	af
+	ret
+	endif
+
+	if MIXED
+; =====================================================================
+; DETECT -- format of the disk in drive C (A1.3)
+; =====================================================================
+; Restore, then Read Address on cylinder 0: side 0 must have an ID
+; (else there is no usable disk: CY, and SELDSK returns HL = 0); side 1
+; has IDs with H = 1 only on an 80DS disk.  A 40-track disk has none
+; there -- or, in a single-sided drive, side 0 answers with H = 0.
+; Sets DRVDS[C] (bit 0: 1 = 80DS) and the DPB word of the drive's DPH.
+;
+; Read Address rather than a seek-verify to a cylinder only 80-track
+; disks have: some FD1770 emulations do not verify seeks.  Everything
+; is polled, interrupts off, with time limits: no command here waits
+; for an index pulse, which an empty drive never sends.
+; Keeps HL; uses DIRBUF for the ID bytes (the BDOS reloads it).
+; ---------------------------------------------------------------------
+DETECT:
+	push	hl
+	ld	a,(BLALT)		; a clean buffered sector may come
+	and	a			; from the disk that was there
+	jr	nz,DET_KEEP		; before: forget it
+	ld	(BLREAD),a
+DET_KEEP:
+	di
+	ld	a,c
+	call	POINT
+	ld	(hl),0			; no restore in LIGHT (it would wait
+	ld	a,c			; for the index of an empty drive)
+	call	LIGHT			; selects drive C, UNIT = C
+	call	SIDE0
+	ld	a,RSTNOW		; restore, no spin-up, no verify
+	ld	b,12			; up to 3.7 s
+	call	FDCWAIT
+	jr	c,DET_NONE
+	ld	a,RDACMD		; first ID on side 0
+	ld	b,6			; 1.8 s: the motor may be starting
+	call	FDCWAIT
+	jr	c,DET_NONE
+	ld	a,(IMAGSEL)
+	res	SIDE1N,a		; side 1
+	ld	(IMAGSEL),a
+	out	(HRD),a
+	call	TEMP
+	ld	a,RDACMD
+	ld	b,2			; 0.6 s: a few turns
+	call	FDCWAIT
+	ld	b,0			; 40-track ...
+	jr	c,DET_SET
+	ld	a,(DIRBUF+1)		; H of that ID
+	dec	a
+	jr	nz,DET_SET
+	inc	b			; ... or 80DS
+DET_SET:
+	ld	a,(UNIT)
+	ld	e,a
+	ld	d,0
+	ld	hl,DRVDS
+	add	hl,de
+	ld	(hl),b
+	add	a,a			; 16 bytes per DPH
+	add	a,a
+	add	a,a
+	add	a,a
+	ld	e,a
+	ld	hl,DPHTAB+10		; its DPB word
+	add	hl,de
+	ld	de,DPB40
+	dec	b			; B was 1: 80DS
+	jr	nz,DET_DPB
+	ld	de,DPBLKO
+DET_DPB:
+	ld	(hl),e
+	inc	hl
+	ld	(hl),d
+	and	a			; NC: found
+	jr	DET_END
+DET_NONE:
+	ld	a,0FFh			; head position unknown: restore
+	out	(FDCTRK),a		; when the drive is used again
+	scf
+DET_END:
+	push	af
+	call	SIDE0
+	call	LIGHTOF
+	pop	af
+	pop	hl
+	ret
+
+SIDE0:					; SIDE1# high (side 0)
+	ld	a,(IMAGSEL)
+	set	SIDE1N,a
+	ld	(IMAGSEL),a
+	out	(HRD),a
+	ret
+
+; FDCWAIT: issue command A and wait until it ends, at most B x 0.3 s
+; (4 MHz).  Data bytes (Read Address) go to DIRBUF.  CY = timed out
+; (Force Interrupt) or record not found / seek error / CRC error.
+FDCWAIT:
+	out	(FDCMD),a
+	call	TEMP
+	ld	hl,DIRBUF
+FDCW_OUTER:
+	ld	de,4000h
+FDCW_LOOP:
+	in	a,(COM_PORT)
+	rla				; DRQ?
+	jr	nc,FDCW_NODRQ
+	in	a,(FDCDAT)
+	ld	(hl),a
+	inc	hl
+FDCW_NODRQ:
+	in	a,(FDCSTS)
+	rra				; busy?
+	jr	nc,FDCW_DONE
+	dec	de
+	ld	a,d
+	or	e
+	jr	nz,FDCW_LOOP
+	djnz	FDCW_OUTER
+	ld	a,FICMD			; time is up
+	out	(FDCMD),a
+	call	TEMP
+	in	a,(FDCSTS)		; (clears INTRQ)
+	scf
+	ret
+FDCW_DONE:
+	in	a,(FDCSTS)		; clears INTRQ
+	and	018h			; RNF / seek error, CRC
+	ret	z
+	scf
 	ret
 	endif
 
@@ -1159,6 +1335,17 @@ DPBLKO:
 	defb	AL0, AL1
 	defw	CKS, OFF_TRACKS
 
+	if MIXED
+; DPB40 -- the A1.1 format, for 40-track disks (A1.3): 1 KB blocks,
+; 152 KB, 64 directory entries in 4 reserved blocks
+DPB40:
+	defw	32
+	defb	3, 7, 0
+	defw	151, 63
+	defb	0F0h, 000h
+	defw	16, 2
+	endif
+
 ; =====================================================================
 ; DPHTAB -- one Disk Parameter Header per drive (all the same DPB)
 ; =====================================================================
@@ -1196,6 +1383,9 @@ TENTAT:		defb	0E5h		; seek attempts left
 IMAGSEL:	defb	0E5h		; shadow of the HRD latch
 HIGH1:		defb	0E5h		; record half: 0 low, 1 high
 DRVTBL:		defs	4, 0E5h		; cylinder of each drive (FFh = ?)
+	if MIXED
+DRVDS:		defs	4, 0E5h		; bit 0: 1 = 80DS disk, 0 = 40-track
+	endif
 UNIT:		defb	0E5h		; drive currently selected
 TUNIT:		defb	0E5h		; drive being selected (LIGHT)
 UNITDR:		defb	0E5h		; drive from SELDSK
@@ -1214,10 +1404,29 @@ SEEK_TARGET:	equ	BLCYL		; SEEK goes to the folded cylinder
 SEEK_TARGET:	equ	BLPIST		; SEEK goes to the CP/M track
 	endif
 BLBUFF:					; 256-byte sector buffer,
-	if RESIDUE			; then the 32-byte BIOS stack
+	if MIXED			; then the 32-byte BIOS stack
+; A1.3: the sign-on lives here until the first disk access (the IPL
+; loads the whole image, 31 sectors)
+SIGNON:
+	defb	ESC, "H", ESC, "J"
+	defm	"CP/M Version 2.2"
+	defb	CR, LF
+	defm	"Copyright by DIGITAL RESEARCH, Inc."
+	defb	CR, LF, LF
+	defm	"Cbios Version A1.3 80DS (80 tracks, 2 sides)"
+	defb	CR, LF
+	defm	"  and 40 track A1.1 disks in any drive"
+	defb	CR, LF
+	defm	"based on Cbios A1.1 Copyright by TMX PORTUGAL"
+	defb	CR, LF, LF
+	defm	"$"
+	defs	BLBUFF + SECFIS + 32 - $, 0E5h
+	else
+	if RESIDUE
 	include	"cbios_residue.inc"
 	else
 	defs	SECFIS + 32, 0E5h
+	endif
 	endif
 STACK:		defb	0E5h		; top of the BIOS stack
 SVSTK:		defb	0E5h, 0E5h	; caller's SP

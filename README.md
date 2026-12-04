@@ -1,19 +1,20 @@
 # timex-cpm80ds — Timex FDD3000 CP/M 2.2, CBIOS A1.2 "80DS"
 
 A buildable source tree for the TMX Portugal CP/M 2.2 of the Timex
-FDD3000, in two configurations from one set of sources:
+FDD3000, in three configurations from one set of sources:
 
 | config | what | disk | output |
 |--------|------|------|--------|
 | `a11`  | the original CBIOS A1.1 (3 June 1986), 40 tracks, 1 side | 160 KB | byte-identical to the original system and utilities (`make verify`) |
 | `a12`  | **CBIOS A1.2 80DS**: 80 cylinders, 2 sides | 640 KB | new system, utilities and a bootable `cpm80ds.dsk` |
+| `a13`  | **CBIOS A1.3**: A1.2 plus 40-track A1.1 disks in any drive | 640 KB / 160 KB | the same, and every tool works with both formats |
 
 No 80-track double-sided CP/M was ever released for the FDD3000. A1.2 is
 what the TMX system needs in order to run on one, nothing more: the CCP,
 the BDOS, the DRI utilities and SYSGEN are unchanged.
 
 ```
-make            # build/a11 and build/a12
+make            # build/a11, build/a12, build/a13 and build/EDIT.COM
 make verify     # A1.1 == the original, byte for byte
 make test       # verify + emulator tests (needs `pip install z80`)
 ```
@@ -106,23 +107,91 @@ exactly. For A1.1 the same procedure reproduces TMX's bitmap bit for bit.
 **SYSGEN, CCP, BDOS**: unchanged. SYSGEN only calls the BIOS (SETTRK 0
 and 1), and the CBIOS decides where those tracks are.
 
+## A1.3: 80DS and 40-track disks together
+
+A1.3 (`config/a13`, `MIXED = 1`) is A1.2 that also reads, writes, formats,
+copies and boots 40-track single-sided A1.1 disks, in any drive, mixed
+freely: an 80DS disk in A: and an A1.1 disk in B:, or the other way round.
+
+**Telling them apart.** When the BDOS logs a drive in (SELDSK with E bit
+0 = 0), the CBIOS (`DETECT`) restores the head and issues Read Address
+on cylinder 0:
+
+- side 0 must answer with an ID, or there is no usable disk: SELDSK
+  returns 0 and the BDOS says `Select` (an empty drive no longer hangs);
+- side 1 answers with H = 1 only on an 80DS disk. A 40-track disk has
+  no IDs there; in a single-sided drive side 0 answers instead, with
+  H = 0.
+
+The drive's DPH then points at the 80DS DPB or at `DPB40` (the A1.1 one),
+and `PREPARA` maps the CP/M track for that drive: cylinder T/2, side T
+AND 1, or cylinder T, side 0. Every wait in `DETECT` is polled with a
+time limit, so no command waits for the index pulse of an empty drive.
+Read Address is used rather than a seek with verify to a cylinder only
+80-track disks have, because some FD1770 cores do not verify seeks (the
+Spectrum Next one verifies nothing: a seek to cylinder 44 of a 40-track
+disk reports success there, while Read Address reports Record Not Found).
+
+**What else changes** (all in `if MIXED` blocks):
+- **IPL**: after track 0 it does a Read Address on side 1: H = 1 means
+  80DS (track 1 is side 1), else step to cylinder 1 as A1.1. It loads 31
+  sectors, the whole CBIOS image, because A1.3 needs all of it.
+- **CBIOS**: `WBOOT` runs `DETECT` on A: first, so a disk of the other
+  format put in A: before ^C loads correctly. The sign-on moved into the
+  sector buffer (printed before the first disk access), and the
+  allocation vectors are sized from DSM, to make room: the RAM areas end
+  at FFFDh.
+- **FORMAT 1.2** asks for 40 or 80 tracks. The 40-track format also
+  blanks side 1 of cylinder 0, where IDs left by an earlier 80DS format
+  would make the disk look like 80DS.
+- **BACKUP 1.2** and **CONFIGUR 1.5** log the disk in through the BDOS
+  and read the format from its DPB (DSM 151 or 157): BACKUP copies 40 or
+  160 tracks (7 or 27 swaps on one drive; format the destination the
+  same way first), CONFIGUR writes SIOTAB's sector to cylinder 1 or to
+  cylinder 0 side 1.
+- **SYSGEN** writes every sector as a directory write (C = 1), so the
+  CBIOS writes it at once. Otherwise the last system sector stays in the
+  CBIOS buffer and the warm boot that ends SYSGEN drops it; A1.1 and A1.2
+  lose it too, but there it holds only padding, while in A1.3 it holds
+  the end of the sign-on.
+
+A1.1 cannot read 80DS disks, so an 80DS disk is for A1.2 or A1.3
+systems only.
+
+## EDIT
+
+`build/EDIT.COM` (`src/edit.asm`, on the A1.2 and A1.3 disks) is a small
+full-screen editor with WordStar keys, for the Terminal 3000 and other
+VT52 terminals: `EDIT name.typ` (64 columns) or `EDIT name.typ /80`.
+`^J` shows the keys. The file is held in memory in a gap buffer (up to
+about 48 KB of text); saving keeps the old file as `name.BAK`. The screen is
+drawn into a buffer and only the changes are sent, with the terminal's
+own scrolling (LF at the bottom row, ESC I at the top); drawing stops as
+soon as a key is waiting. The terminal codes, rows and columns are in a
+patch area at 0103h. It uses the BIOS console directly, so it does not
+depend on the disk format or the configuration.
+
 ## Layout
 
 ```
-config/a11|a12/config.inc  the two configurations (geometry, revision)
+config/a11|a12|a13/        the three configurations (config.inc:
+                           geometry, revision, MIXED)
 include/cpm_equs.inc       hardware, memory map, derived DPB values
 src/                       ipl, cbios (+ A1.1 RAM residue), ccp, bdos,
-                           sysgen, format, backup, configur, movcpm
+                           sysgen, format, backup, configur, movcpm,
+                           edit
 tools/mkmovcpm.py          MOVCPM module + relocation bitmap
 tools/mkdisk.py            bootable EDSK: system tracks + files
 tools/dsk.py, cpmfs.py     EDSK and CP/M filesystem (cpm40, cpm80ds)
 tools/fdd3000emu.py        FDD3000 emulator for the tests (Z80, FD1770,
                            HRD latch; console trapped at the BIOS)
 tests/                     test_emu_a11 (original disk), test_a11_build,
-                           test_a12 (80DS)
+                           test_a12 (80DS), test_a13 (80DS + 40-track),
+                           test_edit (EDIT)
 ref/                       original binaries + CBIOS.MAC (TMX source)
 build/<cfg>/               system.bin, *.COM, cpm40.dsk / cpm80ds.dsk,
                            *.lbl, cbios_cb.inc, movcpm_module.bin
+build/EDIT.COM             the editor (+ edit.lbl)
 ```
 
 ## Tests
@@ -147,6 +216,33 @@ CBIOS of each build:
   - CONFIGUR writing exactly one sector at cylinder 0 / side 1 / R 14,
     and the disk still booting;
   - MOVCPM 64 * equal to the system tracks, then SYSGEN and a boot.
+- **The A1.3 disk**, 60 checks, with A1.1 disks (`build/a11/cpm40.dsk`)
+  next to it:
+  - cold boot (IPL: side 1 has IDs with H = 1, 31 sectors, no step);
+  - a 40-track disk in B:: DIR equal to `cpmfs` (cpm40), STAT 152 KB and
+    64 entries while A: stays 632 KB, SAVE and PIP both ways
+    byte-identical, writes only on side 0 below cylinder 40;
+  - disk changes in B: (80DS, then 40-track again, each after ^C), an
+    empty drive (one `Select` error, back to A>), then a disk put in;
+  - detection with an FD1770 whose seeks never fail verification (as on
+    the Spectrum Next core), and in a single-sided drive;
+  - FORMAT 40 over an 80DS disk (side 1 of cylinder 0 left without IDs),
+    SYSGEN onto it, booting it (IPL steps to cylinder 1), warm boot on
+    it, then an 80DS disk swapped into A: and ^C;
+  - CONFIGUR on both formats (cylinder 1, or cylinder 0 side 1), FORMAT
+    80 × 2;
+  - BACKUP of a 40-track disk on two drives and on one (7 swaps), and of
+    an 80DS disk;
+  - MOVCPM 64 * equal to the A1.3 system tracks.
+- **EDIT**: typing, saving (CR LF, ^Z, `.BAK`), moving and scrolling,
+  find, the edit keys, long lines and tabs with the horizontal offset, 64
+  and 80 columns, a file too big for memory, a full disk, the help
+  screen, and 400 steps of random keys. After every step the screen of a
+  model of the Terminal 3000 must show exactly the editor's text, cursor
+  and status line.
+
+A1.3 has also been run in Fuse (the TC3256/FDD3000 fork): an A1.1 disk
+in B: under an 80DS A:, and a 40-track A1.3 disk booting.
 
 ## Using it on real hardware (untested)
 
@@ -159,13 +255,14 @@ FDD3000 yet. To try it:
 - Write `build/a12/cpm80ds.dsk` (EDSK) to a disk with an HxC, Greaseweazle
   or similar, and boot it. A1.2's FORMAT and SYSGEN can make further
   disks.
-- All four drives use the same DPB. An A1.2 system cannot read A1.1
-  (40-track) disks, and A1.1 cannot read cpm80ds disks.
+- A1.2: all four drives use the same DPB. An A1.2 system cannot read
+  A1.1 (40-track) disks, and A1.1 cannot read cpm80ds disks. A1.3
+  (`build/a13/cpm80ds.dsk`) reads both, in 40- and 80-track drives alike.
 
 ## License and third-party material
 
-The build system, the A1.2 changes, the tools (`tools/`) and the tests
-are released under the MIT license (`LICENSE`).
+The build system, the A1.2 and A1.3 changes, EDIT, the tools (`tools/`)
+and the tests are released under the MIT license (`LICENSE`).
 
 The tree also contains, as original binaries in `ref/` and as
 reassembled source in `src/`, material by others, which keeps its

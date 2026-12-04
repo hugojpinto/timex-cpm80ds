@@ -16,6 +16,9 @@
 ;   A1.1, single sided : cylinder 1  -> Step In
 ;   A1.2, 80DS         : cylinder 0, side 1 (CP/M track T = cylinder
 ;                        T/2, side T AND 1) -> flip SIDE1# low, no step
+;   A1.3, either       : Read Address on side 1 -- IDs with H = 1 make
+;                        it an 80DS disk (side 1), else as A1.1 (step)
+;                        A1.3 loads 31 sectors: the whole CBIOS image
 ; Only that one transition happens: the IPL never reads past track 1.
 ;
 ; =====================================================================
@@ -24,7 +27,11 @@
 
 HRD_BOOT:	equ	05Eh		; 0101_1110b, see below
 HRD_BOOT_S1:	equ	HRD_BOOT & ~(1 << SIDE1N) & 0FFh ; same, side 1 (4Eh)
+	if MIXED
+IPL_SECTORS:	equ	31		; 15 + 16 sectors: E000h-FEFFh
+	else
 IPL_SECTORS:	equ	30		; 15 + 15 sectors = 7680 bytes
+	endif
 
 	org	IPL_BASE
 
@@ -108,6 +115,51 @@ IPL_NEXT_SECTOR:
 IPL_NEXT_TRACK:
 	inc	d			; CP/M track 1
 	ld	e,000h
+	if MIXED
+; Which format?  Side 1 of cylinder 0 has IDs with H = 1 only on an
+; 80DS disk.  The 6 ID bytes go to (HL), where the next sector lands.
+	ld	a,HRD_BOOT_S1		; side 1
+	out	(HRD),a
+	push	bc
+	push	hl
+	ld	b,00Ah
+IPL_RA_SETTLE:
+	djnz	IPL_RA_SETTLE
+	ld	a,RDACMD
+	out	(FDCMD),a
+	ld	b,12h			; let BUSY come up
+IPL_RA_START:
+	djnz	IPL_RA_START
+IPL_RA_POLL:
+	in	a,(COM_PORT)
+	rla
+	jr	nc,IPL_RA_NODRQ
+	in	a,(FDCDAT)
+	ld	(hl),a
+	inc	hl
+IPL_RA_NODRQ:
+	in	a,(FDCSTS)
+	rra
+	jr	c,IPL_RA_POLL
+	pop	hl
+	pop	bc
+	in	a,(FDCSTS)		; (clears INTRQ)
+	and	018h			; RNF, CRC: no ID there
+	jr	nz,IPL_TRACK_40
+	inc	hl
+	ld	a,(hl)			; H
+	dec	hl
+	dec	a
+	jr	z,IPL_READ_SECTOR	; H = 1: 80DS, stay on side 1
+IPL_TRACK_40:
+	ld	a,HRD_BOOT		; 40-track: side 0, cylinder 1
+	out	(HRD),a
+	ei
+	ld	a,STICMD
+	out	(FDCMD),a
+	halt
+	jr	IPL_READ_SECTOR
+	else
 	if NSIDES == 2
 ; Track 1 is the other side of cylinder 0: no head movement at all,
 ; just pull SIDE1# low.  (Cylinder and the FDC track register stay 0,
@@ -126,6 +178,7 @@ IPL_SIDE_SETTLE:			; changing SIDE1#
 	ld	a,STICMD		; 55h: step in, update track register
 	out	(FDCMD),a
 	halt
+	endif
 	endif
 	jr	IPL_READ_SECTOR
 

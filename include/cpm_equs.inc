@@ -115,6 +115,7 @@ RDSCMD:		equ	080h		; Read single sector
 RDMCMD:		equ	098h		; Read multiple sectors
 WRSCMD:		equ	0A0h		; Write sector (with precompensation)
 RDACMD:		equ	0CCh		; Read address (diagnostic)
+RSTNOW:		equ	009h		; Restore: no spin-up wait, no verify (A1.3)
 FICMD:		equ	0D0h		; Force interrupt
 
 ; ---- FD1770 status bits ----
@@ -171,7 +172,11 @@ DSM:		equ	(NTRK - OFF_TRACKS) * 4096 / BLS - 1
 CKS:		equ	(DRM + 1) / 4	; directory check vector bytes
 AL0:		equ	(0FF00h >> DIRBLK) & 0FFh
 AL1:		equ	0		; DIRBLK <= 8 in every configuration
+	if MIXED
+ALV_SIZE:	equ	DSM / 8 + 1	; A1.3: just what DSM needs (RAM is short)
+	else
 ALV_SIZE:	equ	32		; allocation vector bytes (DSM <= 255)
+	endif
 BLOCK_SIZE:	equ	BLS
 	if BLS == 1024
 BSH:		equ	3

@@ -6,7 +6,7 @@
 ; Reads/writes CP/M system tracks (2 tracks, 32 sectors each).
 ; Sequential sector table (no interleave on system tracks).
 ;
-; Identical in A1.1 and A1.2: SYSGEN only talks to the CBIOS (SETTRK 0
+; Identical in A1.1 and A1.2 (A1.3: see BIOS_WRITE): SYSGEN only talks to the CBIOS (SETTRK 0
 ; and 1), and the CBIOS decides where those tracks are -- cylinders 0
 ; and 1 (A1.1), or cylinder 0 side 0 and side 1 (A1.2), which is where
 ; the IPL and WBOOT read them.
@@ -211,6 +211,12 @@ RETRY_IO:	; Increment retry counter, re-attempt read or write
 	ld a,(DMA_PAGE)		; DMA_PAGE: 0 = reading from source, 1 = writing to dest
 	or a			; zero means source disk -> read sector
 	jp z,DO_READ		;025c
+	if MIXED
+	ld c,001h		; A1.3: "directory" write, so the CBIOS writes
+				; each sector at once -- a sector left in its
+				; buffer is dropped by the warm boot that ends
+				; SYSGEN, and A1.3 needs the last one (FE00h)
+	endif
 	call BIOS_WRITE		; non-zero means dest disk -> write sector
 	jp CHECK_READ_OK		;0262
 DO_READ:	; Call BIOS READ, check return status

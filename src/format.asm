@@ -6,6 +6,9 @@
 ;       40 cylinders, side 0 only.
 ; A1.2  Version 1.1: NCYL cylinders x NSIDES sides (80 x 2), formats
 ;       side 0 then side 1 of each cylinder and only then steps in.
+; A1.3  Version 1.2: asks for 40 tracks (A1.1, side 0) or 80 x 2.  A
+;       40-track format also blanks side 1 of cylinder 0, where old
+;       80DS IDs would make the CBIOS take the disk for an 80DS one.
 ;
 ; Drives the FD1770 directly: RESTORE, WRITE TRACK, READ SECTOR to
 ; verify, STEP IN.  A JP to FORMAT_INTRPT is planted at 0038h; Write
@@ -76,6 +79,27 @@ FORMAT_DRIVE_PROMPT:	; Prompt user to select drive (A-D) or Q to quit
 	ld (VAR_DRIVE_SEL),a		; save drive number to VAR_DRIVE_SEL
 	ld c,002h		; BDOS func 2: echo drive letter to console
 	call BDOS_VEC		;0150
+	if MIXED
+	ld de,STR_TRACKS	; "40 or 80 tracks (4/8)? "
+	ld c,009h
+	call BDOS_VEC
+FMT_TRACKS_KEY:
+	ld c,006h
+	ld e,0ffh
+	call BDOS_VEC
+	cp 003h			; Ctrl-C
+	jp z,WBOOT_VEC
+	cp "4"
+	jr z,FMT_TRACKS_SET
+	cp "8"
+	jr nz,FMT_TRACKS_KEY
+FMT_TRACKS_SET:
+	ld e,a
+	sub "4"			; 0: 40 x 1, 4: 80 x 2
+	ld (VAR_FMT80),a
+	ld c,002h		; echo it
+	call BDOS_VEC
+	endif
 	ld de,STR_PUT_DISK		; "Put the diskette to be formatted in drive "
 	ld c,009h		;0156
 	call BDOS_VEC		;0158
@@ -121,7 +145,17 @@ FORMAT_STORE_DRV:	; Store selected drive, print confirmation
 	ld c,009h		;01ad
 	call BDOS_VEC		;01af
 	call BUILD_SECTOR_ID		; build sector header template for Write Track
+	if MIXED
+	ld a,(VAR_FMT80)
+	or a
+	ld b,NCYL * NSIDES	; 80 x 2 ...
+	jr nz,FMT_PASSES_SET
+	call FMT_BLANK_S1	; ... or 40: no IDs on side 1 of cylinder 0
+	ld b,40
+FMT_PASSES_SET:
+	else
 	ld b,NCYL * NSIDES	; one pass per side-track (40, or 80 x 2)
+	endif
 	ld a,00ah		; 10 attempts per track
 	ld (VAR_RETRY),a		;01b9
 FORMAT_TRACK_LOOP:	; Format + verify one side-track
@@ -366,14 +400,48 @@ FMT_SIDE_SETTLE:
 ; only after the verify also lets a retried track keep its C.
 ; ---------------------------------------------------------------------
 FMT_NEXT_TRACK:
+	if MIXED
+	ld a,(VAR_FMT80)
+	or a
+	jr z,FMT_NEXT_CYL	; 40-track: side 0 only
+	endif
 	ld hl,FMT_ID_H
 	ld a,(hl)
 	xor 001h
 	ld (hl),a
 	ret nz			; now side 1 of the same cylinder
+FMT_NEXT_CYL:
 	ld hl,FMT_ID_C
 	inc (hl)		; next cylinder
 	jp FDC_STEP_IN
+	endif
+
+	if MIXED
+; =====================================================================
+; FMT_BLANK_S1 -- side 1 of cylinder 0 gets a track of 4Eh, no IDs
+; =====================================================================
+; (A single-sided drive writes it on side 0, which is formatted right
+; after.)  Write protection shows up on the first real track.
+; ---------------------------------------------------------------------
+FMT_BLANK_S1:
+	ld hl,FMT_ID_H
+	inc (hl)		; side 1 ...
+	call FMT_SELECT_SIDE
+	dec (hl)		; ... and back to 0 for the format
+	ei
+	call FMT_BLANK_TRACK
+	ret
+FMT_BLANK_TRACK:		; Write Track, all 4Eh; FORMAT_INTRPT
+	ld c,0c3h		; returns to FMT_BLANK_S1
+	ld l,04eh
+	ld a,0feh
+	out (0c0h),a
+FMT_BLANK_DRQ:
+	in a,(02fh)
+	rla
+	jr nc,FMT_BLANK_DRQ
+	out (c),l
+	jr FMT_BLANK_DRQ
 	endif
 WRITE_TRACK:	; Write Track (FEh): write complete track format data
 	ld de,FMT_ID_ORDER		; R values for sectors 1..15 (+ next track's 0)
@@ -518,18 +586,28 @@ VAR_DRIVE_SEL:	; drive to format (0-3)
 	defb 0E5h
 VAR_RETRY:	; attempts left for the current track
 	defb 0E5h, 0E5h
+	if MIXED
+VAR_FMT80:	; 0: 40 tracks, side 0; else 80 x 2
+	defb 0E5h
+	endif
 
 ; =====================================================================
 ; MESSAGES ($-terminated, BDOS function 9)
 ; =====================================================================
 STR_BANNER:
 	defb CR, LF
+	if MIXED
+	defm "     *** TC COMPUTERS CP/M DISK FORMAT Version 1.2 ***"
+	defb CR, LF
+	defm "     80DS (80 tracks, 2 sides) or 40 tracks (A1.1)"
+	else
 	if REV >= 12
 	defm "     *** TC COMPUTERS CP/M DISK FORMAT Version 1.1 ***"
 	defb CR, LF
 	defm "     80DS: 80 tracks, 2 sides -- based on Version 1.0"
 	else
 	defm "     *** TC COMPUTERS CP/M DISK FORMAT Version 1.0 ***"
+	endif
 	endif
 	defb CR, LF
 	defm "         Copyright by TMX Portugal"
@@ -575,6 +653,10 @@ STR_HW_FAULT:
 STR_ANOTHER:
 	defb CR, LF, LF
 	defm "Format another (Y/N)? $"
+	if MIXED
+STR_TRACKS:
+	defm "  40 or 80 tracks (4/8)? $"
+	endif
 
 ; =====================================================================
 ; Pad to whole 128-byte records with E5h (the original file is 1536

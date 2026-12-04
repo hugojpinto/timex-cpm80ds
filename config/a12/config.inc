@@ -19,3 +19,4 @@ BLS:		equ	4096		; CP/M allocation block size
 DRM:		equ	127		; directory entries - 1 (128 entries = 4 KB)
 DIRBLK:		equ	1		; one 4 KB block holds the whole directory
 RESIDUE:	equ	0		; clean E5h fill instead of 1986 RAM residue
+MIXED:		equ	0		; 1 = also read/write 40-track A1.1 disks (A1.3)

@@ -2,7 +2,7 @@
 # timex-cpm80ds -- Timex FDD3000 CP/M 2.2, CBIOS A1.1 and A1.2 (80DS)
 # =====================================================================
 #
-#   make            build both configurations (build/a11, build/a12)
+#   make            build all configurations (build/a11, a12, a13)
 #   make verify     A1.1 must be byte-identical to the original (ref/)
 #   make test       verify + emulator tests (tests/)
 #   make clean
@@ -17,14 +17,20 @@
 
 ASM     ?= z80asm
 PYTHON  ?= python3
-CONFIGS := a11 a12
+CONFIGS := a11 a12 a13
 GEOM_a11 := cpm40
 GEOM_a12 := cpm80ds
+GEOM_a13 := cpm80ds
 
 # DRI utilities copied unchanged onto the generated disks
 DRI_COMS := PIP STAT ED ASM DDT DUMP LOAD SUBMIT XSUB
 # TMX utilities built here
 TMX_COMS := SYSGEN FORMAT BACKUP CONFIGUR MOVCPM
+# programs that are the same for every configuration (build/), and the
+# disks that get them (A1.1 keeps the original set)
+NEW_COMS := EDIT
+NEW_a12 := $(NEW_COMS)
+NEW_a13 := $(NEW_COMS)
 
 SRC := src
 INC := include
@@ -92,14 +98,20 @@ $$(B$(1))/MOVCPM.COM: $(SRC)/movcpm.asm $$(DEPS$(1)) $$(B$(1))/disk/base.inc $$(
 
 # bootable disk image with the system, the TMX and the DRI utilities
 $$(B$(1))/$$(GEOM_$(1)).dsk: tools/mkdisk.py tools/dsk.py tools/cpmfs.py $$(B$(1))/system.bin \
-		$$(TMX_COMS:%=$$(B$(1))/%.COM) $$(DRI_COMS:%=ref/%.COM)
+		$$(TMX_COMS:%=$$(B$(1))/%.COM) $$(DRI_COMS:%=ref/%.COM) $$(NEW_$(1):%=build/%.COM)
 	$(PYTHON) tools/mkdisk.py -g $$(GEOM_$(1)) -s $$(B$(1))/system.bin -o $$@ \
-		$$(TMX_COMS:%=$$(B$(1))/%.COM) $$(DRI_COMS:%=ref/%.COM)
+		$$(TMX_COMS:%=$$(B$(1))/%.COM) $$(DRI_COMS:%=ref/%.COM) $$(NEW_$(1):%=build/%.COM)
 
 $(1): $$(B$(1))/system.bin $$(TMX_COMS:%=$$(B$(1))/%.COM) $$(B$(1))/$$(GEOM_$(1)).dsk
 endef
 
 $(foreach c,$(CONFIGS),$(eval $(call CONFIG_RULES,$(c))))
+
+# EDIT.COM: full-screen editor, the same for every configuration (the
+# terminal settings are in a patch area at its start)
+build/EDIT.COM: $(SRC)/edit.asm
+	@mkdir -p build
+	$(ASM) $< -o $@ --label=build/edit.lbl
 
 # ---------------------------------------------------------------------
 # A1.1 must rebuild the original system and utilities byte for byte
@@ -116,10 +128,12 @@ verify: a11
 	done; \
 	test $$ok = 1 && echo "verify: A1.1 is byte-identical to the original"
 
-test: verify a12
+test: verify a12 a13
 	$(PYTHON) tests/test_emu_a11.py
 	$(PYTHON) tests/test_a11_build.py
 	$(PYTHON) tests/test_a12.py
+	$(PYTHON) tests/test_a13.py
+	$(PYTHON) tests/test_edit.py
 
 clean:
 	rm -rf build

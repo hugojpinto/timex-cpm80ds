@@ -41,6 +41,10 @@ SIO_CYL:	equ	SIO_TRACK
 SIO_SIDE:	equ	0
 	endif
 SIO_SELMASK:	equ	05Fh - SIO_SIDE * 10h	; side 1: SIDE1# (bit 4) low
+	if MIXED
+; A1.3: the same sector on a 40-track A1.1 disk (cylinder = track)
+SIO_SELMASK40:	equ	05Fh
+	endif
 
 
 
@@ -347,6 +351,9 @@ SAVE_PROMPT:	; Print "TO CONTINUE" prompt after save
 	call READ_KEY		;0346
 	jp CONFIG_LOCATE_SIOTAB		;0349
 DISK_SELECT_INIT:	; Select drive, FDC RESTORE, seek to track 1
+	if MIXED
+	call SIO_FORMAT		; where is the sector on this disk?
+	endif
 	ld a,(ACTIVE_DRIVE)		; select drive, FDC RESTORE, seek to track 1
 	call SELECT_DRIVE		;034f
 	call FDC_RESTORE		;0352
@@ -401,7 +408,11 @@ FDC_RESTORE_SPIN:	; JR $ spin: broken by INTRPT on RESTORE complete
 	call DELAY_256		;039a
 	ret			;039d
 FDC_INIT_SEEK:	; Seek to track 1 (= cylinder 1, single-sided layout) with verify
+	if MIXED
+	ld a,(VAR_SIO_CYL)
+	else
 	ld a,SIO_CYL		; cylinder of that system sector
+	endif
 	out (0c3h),a		;03a0	; FDCDAT: FD1770 data register
 	ld a,014h		; SEKCMD (14h): seek with verify
 	out (0c0h),a		;03a4	; FDCSTS/FDCMD: FD1770 status/command
@@ -456,6 +467,34 @@ WRITE_WAIT_BUSY:	; Poll FDC BUSY after the sector write, mask errors
 	jr nz,WRITE_WAIT_BUSY		;03ff
 	and 01ch		;0401
 	ret			;0403
+	if MIXED
+; SIO_FORMAT (A1.3): log the disk in through the BDOS; its DPB tells
+; a 40-track A1.1 disk (DSM 151) from an 80DS one (DSM 157)
+SIO_FORMAT:
+	ld c,BDOS_RSTDSK
+	call BDOS_VEC
+	ld a,(ACTIVE_DRIVE)
+	ld e,a
+	ld c,BDOS_SELDSK
+	call BDOS_VEC
+	ld c,BDOS_GETDPB
+	call BDOS_VEC
+	ld de,5
+	add hl,de
+	ld a,(hl)		; DSM, low byte
+	cp 155
+	ld hl,SIO_CYL + SIO_SELMASK * 256
+	jr nc,SIO_FORMAT_SET
+	ld hl,SIO_TRACK + SIO_SELMASK40 * 256
+SIO_FORMAT_SET:
+	ld (VAR_SIO_CYL),hl
+	ret
+VAR_SIO_CYL:	; cylinder of the SIOTAB sector ...
+	defb SIO_CYL
+VAR_SIO_MASK:	; ... and the HRD mask for its side
+	defb SIO_SELMASK
+	endif
+
 SELECT_DRIVE:	; Select drive via HRD (E0h) bitmask rotation
 	ld a,(ACTIVE_DRIVE)		; select drive via HRD: build bitmask, LED on
 	inc a			;0407
@@ -466,7 +505,13 @@ SELECT_DRIVE:	; Select drive via HRD (E0h) bitmask rotation
 SELECT_DRV_MASK:	; Rotate bitmask to select correct drive bit
 	rlca			;040f
 	djnz SELECT_DRV_MASK		;0410
+	if MIXED
+	ld b,a
+	ld a,(VAR_SIO_MASK)
+	and b
+	else
 	and SIO_SELMASK		; drive N, MFM, LED on, side of that sector
+	endif
 	out (0e0h),a		;0414	; HRD: system control latch
 	ret			;0416
 DISK_ERROR:	; Disk error: print error message on status line
@@ -916,10 +961,14 @@ strings_first:
 ; =====================================================================
 ; STRING DATA ($-terminated messages, menu labels, baud rate names)
 ; =====================================================================
+	if MIXED
+	defm "       *** TC COMPUTERS CP/M CONFIGUR Version 1.5 ***"
+	else
 	if REV >= 12
 	defm "       *** TC COMPUTERS CP/M CONFIGUR Version 1.4 ***"
 	else
 	defm "       *** TC COMPUTERS CP/M CONFIGUR Version 1.3 ***"	;06ca
+	endif
 	endif
 	defb 00Dh, 00Ah	;06ff  CR, LF
 	defm "                Copyright by TMX Portugal "	;0701

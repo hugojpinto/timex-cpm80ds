@@ -18,3 +18,4 @@ DIRBLK:		equ	4		; blocks reserved by AL0/AL1 (A1.1 reserves 4
 					; although 64 entries need only 2)
 RESIDUE:	equ	1		; keep the 1986 RAM residue that SYSGEN
 					; captured in the sector buffer / stack area
+MIXED:		equ	0		; 1 = also read/write 40-track A1.1 disks (A1.3)
